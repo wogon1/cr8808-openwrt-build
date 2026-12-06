@@ -2,6 +2,9 @@ name: Build CR880x OpenWrt
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/cr8808-q6-wcss-recovery
 
 jobs:
   build:
@@ -31,6 +34,16 @@ jobs:
           git clone --depth=1 \
             -b ipq50xx-mainline-kernel-5.15-openwrt-23.05 \
             https://github.com/hzyitc/openwrt-redmi-ax3000.git openwrt
+          git -C openwrt fetch --depth=1 origin 6faaa1504fd5c5ca34f61b22ab07851907604c59
+          git -C openwrt checkout --detach 6faaa1504fd5c5ca34f61b22ab07851907604c59
+          test "$(git -C openwrt rev-parse HEAD)" = "6faaa1504fd5c5ca34f61b22ab07851907604c59"
+
+      - name: Apply Q6/WCSS recovery patches
+        run: |
+          grep -q 'qcom,smp2p-feature-ssr-ack' openwrt/target/linux/ipq50xx/patches/811-qcom-smp2p-add-subsystem-ack-support.patch
+          grep -q 'qcom,smp2p-feature-ssr-ack' openwrt/target/linux/ipq50xx/patches/823-arm64-dts-qcom-ipq5018-Add-Wifi-node.patch
+          cp patches/target/linux/ipq50xx/patches/*.patch openwrt/target/linux/ipq50xx/patches/
+          cp patches/package/kernel/mac80211/patches/ath11k/*.patch openwrt/package/kernel/mac80211/patches/ath11k/
 
       - name: Add OpenClash package
         working-directory: openwrt
@@ -139,5 +152,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cr880x-openwrt-initramfs-and-openclash
-          path: output/*
+          name: cr8808-q6-recovery-candidate
+          path: |
+            output/*
+            Q6_RECOVERY_REPORT.md

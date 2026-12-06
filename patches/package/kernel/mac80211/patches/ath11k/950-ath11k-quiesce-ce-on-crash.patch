@@ -1,0 +1,75 @@
+Subject: [PATCH] wifi: ath11k: quiesce AHB and QCN6122 CE during crash recovery
+
+---
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -391,12 +391,17 @@
+ 	ath11k_ahb_sync_ext_irqs(ab);
+ }
+ 
+-static void ath11k_ahb_stop(struct ath11k_base *ab)
++static void ath11k_ahb_ce_irq_disable_sync(struct ath11k_base *ab)
+ {
+ 	if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+ 		ath11k_ahb_ce_irqs_disable(ab);
+ 	ath11k_ahb_sync_ce_irqs(ab);
+ 	ath11k_ahb_kill_tasklets(ab);
++}
++
++static void ath11k_ahb_stop(struct ath11k_base *ab)
++{
++	ath11k_ahb_ce_irq_disable_sync(ab);
+ 	del_timer_sync(&ab->rx_replenish_retry);
+ 	ath11k_ce_cleanup_pipes(ab);
+ }
+@@ -775,6 +780,8 @@
+ 	.map_service_to_pipe = ath11k_ahb_map_service_to_pipe,
+ 	.power_down = ath11k_ahb_power_down,
+ 	.power_up = ath11k_ahb_power_up,
++	.ce_irq_enable = ath11k_ahb_ce_irqs_enable,
++	.ce_irq_disable = ath11k_ahb_ce_irq_disable_sync,
+ };
+ 
+ static const struct ath11k_hif_ops ath11k_ahb_hif_ops_wcn6750 = {
+@@ -810,6 +817,8 @@
+ 	.map_service_to_pipe = ath11k_pcic_map_service_to_pipe,
+ 	.get_ce_msi_idx = ath11k_pcic_get_ce_msi_idx,
+ 	.config_static_window = ath11k_pcic_config_static_window,
++	.ce_irq_enable = ath11k_pcic_ce_irqs_enable,
++	.ce_irq_disable = ath11k_pcic_ce_irq_disable_sync,
+ };
+ 
+ static int ath11k_core_get_rproc(struct ath11k_base *ab)
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -1844,6 +1844,8 @@
+ 	mutex_lock(&ab->core_lock);
+ 	ath11k_thermal_unregister(ab);
+ 	ath11k_hif_irq_disable(ab);
++	/* Quiesce CE handlers before the data path and SRNGs are freed. */
++	ath11k_hif_ce_irq_disable(ab);
+ 	ath11k_dp_pdev_free(ab);
+ 	ath11k_spectral_deinit(ab);
+ 	ath11k_hif_stop(ab);
+--- a/drivers/net/wireless/ath/ath11k/pcic.c
++++ b/drivers/net/wireless/ath/ath11k/pcic.c
+@@ -377,7 +377,8 @@
+ {
+ 	int i;
+ 
+-	clear_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
++	if (!test_and_clear_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
++		return;
+ 
+ 	for (i = 0; i < ab->hw_params.ce_count; i++) {
+ 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
+@@ -696,7 +697,8 @@
+ {
+ 	int i;
+ 
+-	set_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
++	if (test_and_set_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
++		return;
+ 
+ 	for (i = 0; i < ab->hw_params.ce_count; i++) {
+ 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)

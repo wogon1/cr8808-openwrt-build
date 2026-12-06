@@ -1,0 +1,93 @@
+Subject: [PATCH] soc: qcom: reset SMP2P cached inbound bits before Q6 reboot
+
+---
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -13,6 +13,7 @@
+ #include <linux/mailbox_client.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/soc/qcom/smem.h>
+@@ -148,8 +149,32 @@
+ 
+ 	struct list_head inbound;
+ 	struct list_head outbound;
++	struct list_head instance_node;
++	int irq;
+ 	bool need_ssr_ack;
+ };
++
++static LIST_HEAD(smp2p_instances);
++static DEFINE_MUTEX(smp2p_instances_lock);
++
++void qcom_smp2p_clear_last_value(unsigned int remote_pid)
++{
++	struct qcom_smp2p *smp2p;
++	struct smp2p_entry *entry;
++
++	mutex_lock(&smp2p_instances_lock);
++	list_for_each_entry(smp2p, &smp2p_instances, instance_node) {
++		if (smp2p->remote_pid != remote_pid)
++			continue;
++
++		/* Finish a pending inbound handler before resetting its cache. */
++		synchronize_irq(smp2p->irq);
++		list_for_each_entry(entry, &smp2p->inbound, node)
++			WRITE_ONCE(entry->last_value, 0);
++	}
++	mutex_unlock(&smp2p_instances_lock);
++}
++EXPORT_SYMBOL_GPL(qcom_smp2p_clear_last_value);
+ 
+ static void qcom_smp2p_kick(struct qcom_smp2p *smp2p)
+ {
+@@ -545,7 +570,10 @@
+ 		goto unwind_interfaces;
+ 	}
+ 
+-
++	smp2p->irq = irq;
++	mutex_lock(&smp2p_instances_lock);
++	list_add(&smp2p->instance_node, &smp2p_instances);
++	mutex_unlock(&smp2p_instances_lock);
+ 	return 0;
+ 
+ unwind_interfaces:
+@@ -571,6 +599,11 @@
+ {
+ 	struct qcom_smp2p *smp2p = platform_get_drvdata(pdev);
+ 	struct smp2p_entry *entry;
++
++	mutex_lock(&smp2p_instances_lock);
++	list_del(&smp2p->instance_node);
++	mutex_unlock(&smp2p_instances_lock);
++	synchronize_irq(smp2p->irq);
+ 
+ 	list_for_each_entry(entry, &smp2p->inbound, node)
+ 		irq_domain_remove(entry->domain);
+--- a/include/linux/soc/qcom/smem_state.h
++++ b/include/linux/soc/qcom/smem_state.h
+@@ -3,6 +3,7 @@
+ #define __QCOM_SMEM_STATE__
+ 
+ #include <linux/err.h>
++#include <linux/kconfig.h>
+ 
+ struct device_node;
+ struct qcom_smem_state;
+@@ -59,4 +60,12 @@
+ 
+ #endif
+ 
++#if IS_REACHABLE(CONFIG_QCOM_SMP2P)
++void qcom_smp2p_clear_last_value(unsigned int remote_pid);
++#else
++static inline void qcom_smp2p_clear_last_value(unsigned int remote_pid)
++{
++}
+ #endif
++
++#endif

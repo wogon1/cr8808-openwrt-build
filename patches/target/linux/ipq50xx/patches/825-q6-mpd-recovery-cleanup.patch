@@ -1,0 +1,150 @@
+Subject: [PATCH] remoteproc: qcom: unwind and balance IPQ5018 Q6/PD recovery
+
+---
+--- a/drivers/remoteproc/qcom_q6v5_mpd.c
++++ b/drivers/remoteproc/qcom_q6v5_mpd.c
+@@ -103,17 +103,24 @@
+ 	if (!desc)
+ 		return -EINVAL;
+ 
+-	qcom_q6v5_prepare(&wcss->q6);
++	ret = qcom_q6v5_prepare(&wcss->q6);
++	if (ret)
++		return ret;
++
++	/* The Q6 is held in reset; forget ready bits from its previous boot. */
++	qcom_smp2p_clear_last_value(WCSS_SMEM_HOST);
+ 
+ 	ret = qcom_scm_pas_auth_and_reset(desc->pasid);
+ 	if (ret) {
+-		dev_err(wcss->dev, "wcss_reset failed\n");
+-		return ret;
+-	}
+-
+-	ret = qcom_q6v5_wait_for_start(&wcss->q6, 5 * HZ);
+-	if (ret == -ETIMEDOUT)
+-		dev_err(wcss->dev, "start timed out\n");
++		dev_err(wcss->dev, "wcss_reset failed: %d\n", ret);
++		goto unprepare;
++	}
++
++	ret = qcom_q6v5_wait_for_start(&wcss->q6, 10 * HZ);
++	if (ret) {
++		dev_err(wcss->dev, "start failed: %d\n", ret);
++		goto shutdown;
++	}
+ 
+ 	/* Bring userpd wcss state to default value */
+ 	for_each_available_child_of_node(wcss->dev->of_node, upd_np) {
+@@ -124,6 +131,12 @@
+ 		upd_wcss = upd_rproc->priv;
+ 		upd_wcss->state = WCSS_NORMAL;
+ 	}
++	return 0;
++
++shutdown:
++	qcom_scm_pas_shutdown(desc->pasid);
++unprepare:
++	qcom_q6v5_unprepare(&wcss->q6);
+ 	return ret;
+ }
+ 
+@@ -158,18 +171,25 @@
+ 		ret = qcom_scm_pas_power_up(desc->pasid);
+ 		if (ret) {
+ 			dev_err(wcss->dev, "failed to power up ahb pd\n");
+-			return ret;
++			goto shutdown_root;
+ 		}
+ 	}
+ 
+ 	if (wcss->q6.spawn_bit) {
+ 		ret = q6_wcss_spawn_pd(rproc);
+ 		if (ret)
+-			return ret;
++			goto power_down_pd;
+ 	}
+ 
+ 	wcss->state = WCSS_NORMAL;
+ 	return 0;
++
++power_down_pd:
++	if (desc->reset_seq)
++		qcom_scm_pas_power_down(desc->pasid);
++shutdown_root:
++	rproc_shutdown(dev_get_drvdata(wcss->dev->parent));
++	return ret;
+ }
+ 
+ static int q6_wcss_stop(struct rproc *rproc)
+@@ -182,14 +202,12 @@
+ 	if (!desc)
+ 		return -EINVAL;
+ 
+-	ret = qcom_scm_pas_power_down(desc->pasid);
+-	if (ret) {
+-		dev_err(wcss->dev, "not able to shutdown\n");
+-		return ret;
+-	}
++	ret = qcom_scm_pas_shutdown(desc->pasid);
++	if (ret)
++		dev_err(wcss->dev, "not able to shutdown: %d\n", ret);
+ 	qcom_q6v5_unprepare(&wcss->q6);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int wcss_ahb_pcie_pd_stop(struct rproc *rproc)
+@@ -199,25 +217,22 @@
+ 	const struct wcss_data *desc = of_device_get_match_data(wcss->dev);
+ 	int ret;
+ 
+-	if (rproc->state != RPROC_CRASHED && wcss->q6.stop_bit) {
++	/* A root PD fatal leaves user PD states RUNNING but no firmware to ack. */
++	if (rproc->state != RPROC_CRASHED &&
++	    rpd_rproc->state != RPROC_CRASHED && wcss->q6.stop_bit) {
+ 		ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
+-		if (ret) {
+-			dev_err(&rproc->dev, "pd not stopped\n");
+-			return ret;
+-		}
++		if (ret)
++			dev_warn(&rproc->dev, "pd stop not acknowledged: %d\n", ret);
+ 	}
+ 
+ 	if (desc->reset_seq) {
+ 		ret = qcom_scm_pas_power_down(desc->pasid);
+-		if (ret) {
+-			dev_err(wcss->dev, "failed to power down pd\n");
+-			return ret;
+-		}
+-	}
+-
+-	if (rproc->state != RPROC_CRASHED)
+-		rproc_shutdown(rpd_rproc);
+-
++		if (ret)
++			dev_warn(wcss->dev, "failed to power down pd: %d\n", ret);
++	}
++
++	/* Balance the rproc_boot() in the user PD load path on every stop. */
++	rproc_shutdown(rpd_rproc);
+ 	wcss->state = WCSS_SHUTDOWN;
+ 	return 0;
+ }
+@@ -303,10 +318,13 @@
+ 	if (ret || wcss->state == WCSS_NORMAL)
+ 		return ret;
+ 
+-	return desc->mdt_load_sec(wcss->dev, fw, rproc->firmware,
++	ret = desc->mdt_load_sec(wcss->dev, fw, rproc->firmware,
+ 				desc->pasid, wcss->mem_region,
+ 				wcss->mem_phys, wcss->mem_size,
+ 				&wcss->mem_reloc);
++	if (ret)
++		rproc_shutdown(rpd_rproc);
++	return ret;
+ }
+ 
+ static unsigned long q6_wcss_panic(struct rproc *rproc)
